@@ -1,5 +1,4 @@
 // Copyright 2024–2026 Skip
-// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
 import SwiftUI
@@ -129,7 +128,9 @@ public struct WebDownloadRequest: Equatable, Hashable, Sendable {
 ///
 /// For single-page flows, a navigator is usually enough to keep one browser runtime warm.
 /// For multi-tab browsers, use `persistentWebViewID` so each tab can own and later rebind
-/// its own cached `WebEngine`.
+/// its own cached `WebEngine`. A persistent ID opts into explicit lifetime management:
+/// SkipWeb strongly retains that engine until ``removePersistentWebView(id:)`` or
+/// ``removePersistentWebViews(ids:)`` removes it from the cache.
 public struct WebView : View {
     fileprivate let config: WebEngineConfiguration
     let navigator: WebViewNavigator
@@ -143,8 +144,9 @@ public struct WebView : View {
     let onNavigationFinished: (() -> Void)?
     let onNavigationFailed: (() -> Void)?
     let onDownloadRequested: ((WebDownloadRequest) -> Void)?
+    let onContentRuleBlockedNavigation: ((_ url: URL) -> Void)?
     let scrollDelegate: (any SkipWebScrollDelegate)?
-    let shouldOverrideUrlLoading: ((_ url: URL) -> Bool)?
+    let shouldOverrideUrlLoading: ((_ url: URL, _ isMainFrame: Bool) -> Bool)?
     let persistentWebViewID: String?
 
     private static var engineCache: [String: WebEngine] = [:]
@@ -161,6 +163,26 @@ public struct WebView : View {
     /// Use a stable per-tab identifier, such as a tab UUID string, when each tab should
     /// resume its own history and in-page state after being rebound. Omit
     /// `persistentWebViewID` when the web view does not need cross-mount identity.
+    /// Mounting a cached or navigator-owned engine replaces its script-message delegate
+    /// and window callbacks with this view's configuration, including nil callbacks.
+    /// Provide the current owner's delegate when adopting a prepared or popup engine.
+    /// The existing document, user scripts, and registered channel names are preserved.
+    ///
+    /// - Important: A non-`nil` `persistentWebViewID` stores the engine in a process-wide,
+    ///   strongly held cache. Unmounting this view does not release the engine, and SkipWeb
+    ///   does not automatically evict engines for memory pressure or limit the cache size.
+    ///   Call ``removePersistentWebView(id:)`` when the tab closes or is evicted from the
+    ///   app's warm-tab pool. Each retained engine can keep a native web view, page state,
+    ///   history, and related browser resources in memory.
+    ///
+    /// - Parameter onContentRuleBlockedNavigation: Called on Android when a content rule
+    ///   cancels an HTTP(S) main-frame navigation before the target document loads.
+    /// - Parameter shouldOverrideUrlLoading: Called with the requested URL and whether
+    ///   the navigation targets the main frame. Return `true` to cancel the navigation.
+    /// - Parameter persistentWebViewID: A stable cache key for explicit cross-mount engine
+    ///   retention. IDs share one process-wide namespace. The same ID resolves to the first
+    ///   cached engine and configuration object until removal; mounting updates callback
+    ///   ownership as described above.
     public init(
         configuration: WebEngineConfiguration = WebEngineConfiguration(),
         navigator: WebViewNavigator = WebViewNavigator(),
@@ -172,7 +194,8 @@ public struct WebView : View {
         onNavigationFinished: (() -> Void)? = nil,
         onNavigationFailed: (() -> Void)? = nil,
         onDownloadRequested: ((WebDownloadRequest) -> Void)? = nil,
-        shouldOverrideUrlLoading: ((_ url: URL) -> Bool)? = nil,
+        onContentRuleBlockedNavigation: ((_ url: URL) -> Void)? = nil,
+        shouldOverrideUrlLoading: ((_ url: URL, _ isMainFrame: Bool) -> Bool)? = nil,
         persistentWebViewID: String? = nil
     ) {
         self.config = configuration
@@ -189,28 +212,108 @@ public struct WebView : View {
         self.onNavigationFinished = onNavigationFinished
         self.onNavigationFailed = onNavigationFailed
         self.onDownloadRequested = onDownloadRequested
+        self.onContentRuleBlockedNavigation = onContentRuleBlockedNavigation
         self.shouldOverrideUrlLoading = shouldOverrideUrlLoading
         self.persistentWebViewID = persistentWebViewID
     }
 
+    /// Creates an embedded web view using the original URL-only navigation callback.
+    @available(*, deprecated, message: "Use shouldOverrideUrlLoading with a closure that accepts both the URL and isMainFrame.")
+    public init(
+        configuration: WebEngineConfiguration = WebEngineConfiguration(),
+        navigator: WebViewNavigator = WebViewNavigator(),
+        url initialURL: URL? = nil,
+        html initialHTML: String? = nil,
+        state: Binding<WebViewState> = .constant(WebViewState()),
+        scrollDelegate: (any SkipWebScrollDelegate)? = nil,
+        onNavigationCommitted: (() -> Void)? = nil,
+        onNavigationFinished: (() -> Void)? = nil,
+        onNavigationFailed: (() -> Void)? = nil,
+        onDownloadRequested: ((WebDownloadRequest) -> Void)? = nil,
+        shouldOverrideUrlLoading: @escaping (_ url: URL) -> Bool,
+        persistentWebViewID: String? = nil
+    ) {
+        self.init(
+            configuration: configuration,
+            navigator: navigator,
+            url: initialURL,
+            html: initialHTML,
+            state: state,
+            scrollDelegate: scrollDelegate,
+            onNavigationCommitted: onNavigationCommitted,
+            onNavigationFinished: onNavigationFinished,
+            onNavigationFailed: onNavigationFailed,
+            onDownloadRequested: onDownloadRequested,
+            onContentRuleBlockedNavigation: nil,
+            shouldOverrideUrlLoading: { url, _ in
+                shouldOverrideUrlLoading(url)
+            },
+            persistentWebViewID: persistentWebViewID
+        )
+    }
+
+    /// Prepares a cached engine for navigation without mounting its native view.
+    ///
+    /// Preparation does not load content. Repeated calls return the original engine and
+    /// configuration until `removePersistentWebView(id:)` releases the cache entry.
+    /// Mount a `WebView` with the same persistent ID to adopt its content and history.
+    /// Mounting updates script-message and window callback ownership from that view's
+    /// configuration without replacing the original scripts or channel names.
+    @MainActor
+    public static func preparePersistentEngine(id: String, configuration: WebEngineConfiguration) -> WebEngine {
+        let resolved = resolvePersistentWebEngine(id: id) {
+            #if SKIP
+            // Detached creation still needs the activity's window context when later mounted.
+            if configuration.context == nil {
+                configuration.context = UIApplication.shared.androidActivity
+            }
+            #endif
+            return WebEngine(configuration: configuration)
+        }
+        if !resolved.reused {
+            let owner = WebView(configuration: configuration)
+            owner.configureEngineForLoading(resolved.engine)
+            #if !SKIP
+            let coordinator = owner.makeCoordinator()
+            resolved.engine.preparedUIDelegate = coordinator
+            resolved.engine.webView.uiDelegate = coordinator
+            #endif
+        }
+        return resolved.engine
+    }
+
     /// Removes one cached persistent web view so the next mount recreates its engine.
     ///
-    /// Think of it as explicitly dropping one parked browser engine from the shared cache.
-    /// Multi-tab hosts should call this when a tab closes or when a background tab should
-    /// no longer keep a live engine in memory.
+    /// Call this after the view using the ID has been unmounted. On Android, removal also
+    /// destroys the cached native web view, so removing an engine that is still mounted is
+    /// unsupported. The method does nothing when the ID is not cached.
+    /// Removal cancels queued and in-flight navigation and prevents further URL loads
+    /// through the removed engine; prepare the ID again to obtain a usable replacement.
+    ///
+    /// Removing the cache entry releases SkipWeb's strong reference. It does not force
+    /// deallocation while a navigator, mounted view, or application-owned reference still
+    /// retains the engine. Do not use any remaining reference after Android removal because
+    /// its native web view has been destroyed.
     @MainActor
     public static func removePersistentWebView(id: String) {
         guard let engine = engineCache.removeValue(forKey: id) else {
             return
         }
+        engine.endPersistentOwnership()
+        #if !SKIP
+        engine.preparedUIDelegate = nil
+        #endif
+        #if SKIP
         teardownPersistentWebEngine(engine)
+        #endif
     }
 
     /// Removes multiple cached persistent web views so the next mount recreates their engines.
     ///
-    /// Think of it as a bulk purge for parked browser engines that should no longer stay warm.
-    /// This is useful when a browser feature trims its warm tab pool after memory pressure
-    /// or session changes.
+    /// Use this after the corresponding views have been unmounted when trimming a warm-tab
+    /// pool, responding to memory pressure, ending a session, or closing multiple tabs.
+    /// As with ``removePersistentWebView(id:)``, other strong references can keep an engine
+    /// alive after its cache entry is removed.
     @MainActor
     public static func removePersistentWebViews(ids: [String]) {
         for id in ids {
@@ -239,22 +342,12 @@ public struct WebView : View {
         return (engine, false)
     }
 
+    #if SKIP
     @MainActor
     private static func teardownPersistentWebEngine(_ engine: WebEngine) {
-        engine.stopLoading()
-        #if !SKIP
-        engine.webView.navigationDelegate = nil
-        engine.webView.uiDelegate = nil
-        engine.webView.scrollView.delegate = nil
-        engine.webView.removeFromSuperview()
-        #else
-        engine.webView.stopLoading()
-        engine.webView.loadUrl("about:blank")
-        engine.webView.clearHistory()
-        engine.webView.removeAllViews()
-        engine.webView.destroy()
-        #endif
+        engine.destroyNativeView()
     }
+    #endif
 }
 
 /// The current state of a web page, including the loading status and the current URL
@@ -332,7 +425,7 @@ public final class WebViewNavigator: @unchecked Sendable {
             // navigating away and back to the same WebView screen).
             guard oldValue !== self.webEngine else { return }
             guard let webEngine = self.webEngine else { return }
-            let hasExistingContent = webEngine.webView.currentURL != nil
+            let hasExistingContent = webEngine.hasRequestedContent || webEngine.webView.currentURL != nil
                 || !webEngine.webView.backList.isEmpty
                 || !webEngine.webView.forwardList.isEmpty
             guard !hasExistingContent else { return }
@@ -356,14 +449,11 @@ public final class WebViewNavigator: @unchecked Sendable {
         webEngine?.loadHTML(html, baseURL: baseURL, mimeType: mimeType)
     }
 
+    /// Reserves the engine's initial content request synchronously, then schedules loading.
+    /// A subsequent mount preserves this request even before the platform exposes a URL.
+    /// Does nothing without an attached engine; use `loadOrThrow(url:)` to receive errors.
     @MainActor public func load(url: URL) {
-        Task { @MainActor in
-            do {
-                try await loadOrThrow(url: url)
-            } catch {
-                logger.error("load URL failed: \(url.absoluteString), error: \(String(describing: error))")
-            }
-        }
+        webEngine?.scheduleLoad(url: url)
     }
 
     /// Loads a URL and throws any profile setup/navigation preflight errors.
@@ -506,7 +596,13 @@ struct WebViewClient : android.webkit.WebViewClient {
     let onNavigationCommitted: (() -> Void)?
     let onNavigationFinished: (() -> Void)?
     let onNavigationFailed: (() -> Void)?
-    let shouldOverrideUrlLoadingHandler: ((_ url: URL) -> Bool)?
+    let onContentRuleBlockedNavigation: ((_ url: URL) -> Void)?
+    let shouldOverrideUrlLoadingHandler: ((_ url: URL, _ isMainFrame: Bool) -> Bool)?
+
+    /// Reports a main-frame navigation rejected by SkipWeb's Android content rules.
+    func contentRuleDidBlockNavigation(to url: URL) {
+        onContentRuleBlockedNavigation?(url)
+    }
 
     override func onPageFinished(view: PlatformWebView, url: String) {
         state.updatePageState(webView: view)
@@ -536,7 +632,7 @@ struct WebViewClient : android.webkit.WebViewClient {
         guard let url = URL(string: request.url.toString()) else {
             return false
         }
-        let result = shouldOverrideUrlLoadingHandler?(url) ?? false
+        let result = shouldOverrideUrlLoadingHandler?(url, request.isForMainFrame) ?? false
         if result {
             logger.log("Override URL loading for \(url)")
         }
@@ -584,6 +680,22 @@ struct WebViewDownloadListener : android.webkit.DownloadListener {
     }
 }
 
+/// Receives the anchor href separately from the image source returned by Android hit testing.
+private final class LinkHrefHandler: android.os.Handler {
+    let present: (String) -> Void
+
+    init(present: @escaping (String) -> Void) {
+        self.present = present
+        super.init(android.os.Looper.getMainLooper())
+    }
+
+    override func handleMessage(message: android.os.Message) {
+        if let url = message.data.getString("url"), !url.isEmpty {
+            present(url)
+        }
+    }
+}
+
 final class SkipWebChromeClient : android.webkit.WebChromeClient {
     let webView: WebView
     let webEngine: WebEngine
@@ -596,6 +708,7 @@ final class SkipWebChromeClient : android.webkit.WebChromeClient {
 
     private func inheritParentConfiguration(for childEngine: WebEngine) -> Bool {
         let parentConfig = webEngine.configuration
+        childEngine.inheritAndroidContentBlockerRuntimeIfNeeded(from: webEngine)
         if let profileError = childEngine.inheritAndroidProfile(from: parentConfig) {
             logger.error("onCreateWindow: failed to inherit parent WebProfile \(String(describing: parentConfig.profile)): \(String(describing: profileError))")
             return false
@@ -617,15 +730,19 @@ final class SkipWebChromeClient : android.webkit.WebChromeClient {
         childEngine.webView.addJavascriptInterface(MessageHandlerRouter(webEngine: childEngine), "skipWebAndroidMessageHandler")
         childEngine.installAndroidScriptMessageFacadeIfNeeded()
         childEngine.installAndroidDocumentStartUserScriptsIfNeeded()
+        // A detached popup must not publish its URL, title, or history into the opener.
+        // setupWebView replaces these listeners with the child's owner when mounted.
+        let childState = WebViewState()
         childEngine.webView.setDownloadListener(WebViewDownloadListener(
-            state: self.webView.state,
+            state: childState,
             onDownloadRequested: self.webView.onDownloadRequested
         ))
         childEngine.setAndroidEmbeddedNavigationClient(WebViewClient(
-            state: self.webView.state,
-            onNavigationCommitted: self.webView.onNavigationCommitted,
-            onNavigationFinished: self.webView.onNavigationFinished,
-            onNavigationFailed: self.webView.onNavigationFailed,
+            state: childState,
+            onNavigationCommitted: nil,
+            onNavigationFinished: nil,
+            onNavigationFailed: nil,
+            onContentRuleBlockedNavigation: self.webView.onContentRuleBlockedNavigation,
             shouldOverrideUrlLoadingHandler: self.webView.shouldOverrideUrlLoading
         ))
         childEngine.webView.webChromeClient = self
@@ -650,7 +767,8 @@ final class SkipWebChromeClient : android.webkit.WebChromeClient {
         let params = AndroidCreateWindowParams(
             isDialog: isDialog,
             isUserGesture: isUserGesture,
-            resultMessage: resultMsg
+            resultMessage: resultMsg,
+            parentConfigurationSnapshot: webEngine.configuration
         )
 
         let childEngine: WebEngine?
@@ -707,7 +825,8 @@ extension WebView : ViewRepresentable {
         WebViewCoordinator(webView: self, navigator: navigator, scriptCaller: scriptCaller, config: config)
     }
 
-    @MainActor private func setupWebView(_ webEngine: WebEngine, coordinator: WebViewCoordinator? = nil) -> WebEngine {
+    /// Applies engine settings and script/window transport before either detached or mounted loading.
+    @MainActor private func configureEngineForLoading(_ webEngine: WebEngine) {
         // configure JavaScript
         #if SKIP
         let settings = webEngine.webView.settings
@@ -727,6 +846,50 @@ extension WebView : ViewRepresentable {
         webEngine.webView.addJavascriptInterface(MessageHandlerRouter(webEngine: webEngine), "skipWebAndroidMessageHandler")
         webEngine.installAndroidScriptMessageFacadeIfNeeded()
         webEngine.installAndroidDocumentStartUserScriptsIfNeeded()
+        if config.uiDelegate != nil || config.androidCreateWindowHandler != nil {
+            webEngine.webView.webChromeClient = SkipWebChromeClient(webView: self, webEngine: webEngine)
+        } else {
+            webEngine.webView.webChromeClient = android.webkit.WebChromeClient()
+        }
+        #else
+        let configuration = webEngine.webView.configuration
+        configuration.allowsAirPlayForMediaPlayback = true
+        configuration.suppressesIncrementalRendering = false
+        //configuration.mediaTypesRequiringUserActionForPlayback =
+        //configuration.userContentController =
+        //configuration.allowsInlinePredictions =
+        //configuration.applicationNameForUserAgent =
+        //configuration.limitsNavigationsToAppBoundDomains =
+        //configuration.upgradeKnownHostsToHTTPS =
+
+        let preferences = configuration.defaultWebpagePreferences!
+        preferences.allowsContentJavaScript = config.javaScriptEnabled
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = config.javaScriptCanOpenWindowsAutomatically
+        preferences.preferredContentMode = .recommended
+        // preferences.isLockdownModeEnabled = false // The 'com.apple.developer.web-browser' restricted entitlement is required to disable lockdown mode
+
+        webEngine.refreshMessageHandlers()
+        webEngine.updateUserScripts()
+
+        if (config.customUserAgent != "" ) {
+            webEngine.webView.customUserAgent = config.customUserAgent
+        }
+        #endif
+    }
+
+    @MainActor private func setupWebView(_ webEngine: WebEngine, coordinator: WebViewCoordinator? = nil) -> WebEngine {
+        webEngine.linkMenuGeneration += 1
+        // Adopt the mounted owner's callbacks when reusing a prepared or popup engine.
+        // In particular, a popup must not retain its parent's script-message delegate.
+        webEngine.configuration.scriptMessageDelegate = config.scriptMessageDelegate
+        webEngine.configuration.httpAuthenticationHandler = config.httpAuthenticationHandler
+        webEngine.configuration.uiDelegate = config.uiDelegate
+        #if SKIP
+        webEngine.configuration.androidCreateWindowHandler = config.androidCreateWindowHandler
+        webEngine.configuration.androidCloseWindowHandler = config.androidCloseWindowHandler
+        #endif
+        configureEngineForLoading(webEngine)
+        #if SKIP
         webEngine.webView.setDownloadListener(WebViewDownloadListener(
             state: state,
             onDownloadRequested: onDownloadRequested
@@ -736,13 +899,9 @@ extension WebView : ViewRepresentable {
             onNavigationCommitted: onNavigationCommitted,
             onNavigationFinished: onNavigationFinished,
             onNavigationFailed: onNavigationFailed,
+            onContentRuleBlockedNavigation: onContentRuleBlockedNavigation,
             shouldOverrideUrlLoadingHandler: shouldOverrideUrlLoading
         ))
-        if config.uiDelegate != nil || config.androidCreateWindowHandler != nil {
-            webEngine.webView.webChromeClient = SkipWebChromeClient(webView: self, webEngine: webEngine)
-        } else {
-            webEngine.webView.webChromeClient = android.webkit.WebChromeClient()
-        }
         coordinator?.configureAndroidScrollTracking(webView: webEngine.webView)
 
         // Cross-platform link context menu on Android: when the
@@ -761,27 +920,37 @@ extension WebView : ViewRepresentable {
         webEngine.webView.setOnLongClickListener { view in
             let nativeWebView = view as android.webkit.WebView
             let hitTest = nativeWebView.hitTestResult
-            let type = hitTest.type
-            if type == android.webkit.WebView.HitTestResult.SRC_ANCHOR_TYPE
-                || type == android.webkit.WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE {
-                if let urlString = hitTest.extra, let url = URL(string: urlString),
-                   let actionsProvider = configRef.linkContextMenuActions {
-                    let actions = actionsProvider(url)
-                    if !actions.isEmpty {
-                        let titles: kotlin.Array<CharSequence> = kotlin.Array(actions.count) { i in
-                            actions[i].title as CharSequence
-                        }
-                        let builder = android.app.AlertDialog.Builder(view.context)
-                        builder.setTitle(url.absoluteString)
-                        builder.setItems(titles) { _, which in
-                            if which >= 0 && which < actions.count {
-                                actions[which].handler(url)
-                            }
-                        }
-                        builder.create().show()
-                        return true
+            guard configRef.linkContextMenuActions != nil else { return false }
+            let generation = webEngine.linkMenuGeneration
+            let pageURL = nativeWebView.url
+            let present: (String) -> Void = { urlString in
+                guard webEngine.isCurrentLinkMenu(generation: generation, pageURL: pageURL),
+                      let url = URL(string: urlString),
+                      let provider = configRef.linkContextMenuActions else { return }
+                let actions = provider(url)
+                guard !actions.isEmpty else { return }
+                let titles: kotlin.Array<CharSequence> = kotlin.Array(actions.count) { i in
+                    actions[i].title as CharSequence
+                }
+                let builder = android.app.AlertDialog.Builder(UIApplication.shared.androidActivity ?? view.context)
+                builder.setTitle(url.absoluteString)
+                builder.setItems(titles) { _, which in
+                    if webEngine.isCurrentLinkMenu(generation: generation, pageURL: pageURL),
+                       which >= 0 && which < actions.count {
+                        actions[which].handler(url)
                     }
                 }
+                builder.create().show()
+            }
+            if hitTest.type == android.webkit.WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE {
+                let handler = LinkHrefHandler(present: present)
+                nativeWebView.requestFocusNodeHref(handler.obtainMessage())
+                return true
+            }
+            if hitTest.type == android.webkit.WebView.HitTestResult.SRC_ANCHOR_TYPE,
+               let url = hitTest.extra {
+                present(url)
+                return true
             }
             return false
         }
@@ -835,28 +1004,6 @@ extension WebView : ViewRepresentable {
         //settings.setUseWideViewPort(boolean use)
         //settings.setUserAgentString(String ua)
         #else
-        let configuration = webEngine.webView.configuration
-        configuration.allowsAirPlayForMediaPlayback = true
-        configuration.suppressesIncrementalRendering = false
-        //configuration.mediaTypesRequiringUserActionForPlayback =
-        //configuration.userContentController =
-        //configuration.allowsInlinePredictions =
-        //configuration.applicationNameForUserAgent =
-        //configuration.limitsNavigationsToAppBoundDomains =
-        //configuration.upgradeKnownHostsToHTTPS =
-
-        let preferences = configuration.defaultWebpagePreferences!
-        preferences.allowsContentJavaScript = config.javaScriptEnabled
-        configuration.preferences.javaScriptCanOpenWindowsAutomatically = config.javaScriptCanOpenWindowsAutomatically
-        preferences.preferredContentMode = .recommended
-        // preferences.isLockdownModeEnabled = false // The 'com.apple.developer.web-browser' restricted entitlement is required to disable lockdown mode
-
-        webEngine.refreshMessageHandlers()
-        webEngine.updateUserScripts()
-        
-        if (config.customUserAgent != "" ) {
-            webEngine.webView.customUserAgent = config.customUserAgent
-        }
         #endif
 
         if navigator.webEngine !== webEngine {
@@ -871,7 +1018,7 @@ extension WebView : ViewRepresentable {
         coordinator?.update(from: self)
         #if !SKIP
         if let coordinator, webView.navigationDelegate == nil {
-            webView.navigationDelegate = coordinator
+            WebEngine.bindNavigationDelegate(coordinator, to: webView)
         }
         webView.uiDelegate = coordinator
         webView.scrollView.delegate = coordinator
@@ -931,16 +1078,40 @@ extension WebView : ViewRepresentable {
     }
     #else
     @MainActor private func makeWebEngine(id: String?, config: WebEngineConfiguration, coordinator: WebViewCoordinator) -> WebEngine {
-        let resolvedEngine = Self.resolvePersistentWebEngine(id: id) {
+        let resolvedEngine: (engine: WebEngine, reused: Bool)
+        if let id {
+            resolvedEngine = Self.resolvePersistentWebEngine(id: id) {
+                let engine = WebEngine(configuration: config)
+                logger.info("created WebEngine \(id): \(engine)")
+                return engine
+            }
+        } else if let navigatorEngine = navigator.webEngine {
+            // A popup WKWebView is created by WebKit before SwiftUI mounts its tab. Preserve
+            // that navigator-owned child instead of creating a second WKWebView for the same
+            // page when the popup intentionally has no persistent cache identifier.
+            resolvedEngine = (navigatorEngine, true)
+            logger.info("adopted navigator-owned WebEngine noid: \(navigatorEngine)")
+        } else {
             let engine = WebEngine(configuration: config)
-            logger.info("created WebEngine \(id ?? "noid"): \(engine)")
-            return engine
+            resolvedEngine = (engine, false)
+            logger.info("created WebEngine noid: \(engine)")
         }
         let web = resolvedEngine.engine
+        if let preparedCoordinator = web.preparedUIDelegate {
+            // Move popup ownership before releasing the detached coordinator.
+            for (id, child) in preparedCoordinator.childEnginesByWebViewID {
+                coordinator.childEnginesByWebViewID[id] = child
+            }
+            preparedCoordinator.childEnginesByWebViewID.removeAll()
+        }
+        web.preparedUIDelegate = nil
 
         if resolvedEngine.reused {
             for messageHandlerName in coordinator.messageHandlerNames {
-                web.webView.configuration.userContentController.removeScriptMessageHandler(forName: messageHandlerName)
+                web.webView.configuration.userContentController.removeScriptMessageHandler(
+                    forName: messageHandlerName,
+                    contentWorld: .page
+                )
             }
         }
         _ = setupWebView(web, coordinator: coordinator)
@@ -966,7 +1137,7 @@ extension WebView : ViewRepresentable {
         }
 
         webView.allowsLinkPreview = true
-        webView.navigationDelegate = context.coordinator
+        WebEngine.bindNavigationDelegate(context.coordinator, to: webView)
         webView.scrollView.delegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = config.allowsBackForwardNavigationGestures
@@ -990,69 +1161,78 @@ extension WebView : ViewRepresentable {
             webView.scrollView.refreshControl?.addTarget(context.coordinator, action: #selector(Coordinator.handleRefreshControl), for: .valueChanged)
         }
 
+        let coordinator = context.coordinator
+
         webView.publisher(for: \.title)
             .receive(on: DispatchQueue.main)
-            .sink { title in
+            .sink { [weak coordinator] title in
                 if let title = title, !title.isEmpty {
-                    context.coordinator.state.pageTitle = title
+                    coordinator?.state.pageTitle = title
                 }
             }
-            .store(in: &context.coordinator.subscriptions)
+            .store(in: &coordinator.subscriptions)
 
         webView.publisher(for: \.url)
             .receive(on: DispatchQueue.main)
-            .sink { url in
-                context.coordinator.state.url = url
+            .sink { [weak coordinator] url in
+                coordinator?.state.url = url
             }
-            .store(in: &context.coordinator.subscriptions)
+            .store(in: &coordinator.subscriptions)
 
         webView.publisher(for: \.estimatedProgress)
             .receive(on: DispatchQueue.main)
-            .sink { progress in
+            .sink { [weak coordinator] progress in
                 withAnimation(progress == 0.0 ? .none : .interpolatingSpring) {
-                    context.coordinator.state.estimatedProgress = progress
+                    coordinator?.state.estimatedProgress = progress
                 }
             }
-            .store(in: &context.coordinator.subscriptions)
+            .store(in: &coordinator.subscriptions)
 
         webView.publisher(for: \.themeColor)
             .receive(on: DispatchQueue.main)
-            .sink { themeColor in
-                context.coordinator.state.themeColor = themeColor.flatMap(Color.init(uiColor:))
+            .sink { [weak coordinator] themeColor in
+                coordinator?.state.themeColor = themeColor.flatMap(Color.init(uiColor:))
             }
-            .store(in: &context.coordinator.subscriptions)
+            .store(in: &coordinator.subscriptions)
 
         webView.publisher(for: \.underPageBackgroundColor)
             .receive(on: DispatchQueue.main)
-            .sink { backgroundColor in
-                context.coordinator.state.backgroundColor = backgroundColor.flatMap(Color.init(uiColor:))
+            .sink { [weak coordinator] backgroundColor in
+                coordinator?.state.backgroundColor = backgroundColor.flatMap(Color.init(uiColor:))
             }
-            .store(in: &context.coordinator.subscriptions)
+            .store(in: &coordinator.subscriptions)
 
         webView.publisher(for: \.canGoBack)
             .receive(on: DispatchQueue.main)
-            .sink { canGoBack in
-                context.coordinator.state.canGoBack = canGoBack
+            .sink { [weak coordinator] canGoBack in
+                coordinator?.state.canGoBack = canGoBack
             }
-            .store(in: &context.coordinator.subscriptions)
+            .store(in: &coordinator.subscriptions)
 
         webView.publisher(for: \.canGoForward)
             .receive(on: DispatchQueue.main)
-            .sink { canGoForward in
-                context.coordinator.state.canGoForward = canGoForward
+            .sink { [weak coordinator] canGoForward in
+                coordinator?.state.canGoForward = canGoForward
             }
-            .store(in: &context.coordinator.subscriptions)
+            .store(in: &coordinator.subscriptions)
 
         #endif
 
         if context.coordinator.scriptCaller == nil, let scriptCaller = scriptCaller {
             context.coordinator.scriptCaller = scriptCaller
         }
-        context.coordinator.scriptCaller?.caller = {
-            webView.evaluateJavaScript($0, completionHandler: $1)
+        context.coordinator.scriptCaller?.caller = { [weak webView] script, completion in
+            guard let webView else {
+                completion?(nil, CancellationError())
+                return
+            }
+            webView.evaluateJavaScript(script, completionHandler: completion)
         }
 
-        context.coordinator.scriptCaller?.asyncCaller = { js, args, frame, world in
+        context.coordinator.scriptCaller?.asyncCaller = { [weak webView] js, args, frame, world in
+            guard let webView else {
+                throw CancellationError()
+            }
             // work-around for iOS<18.4 crash: https://github.com/skiptools/skip-web/issues/8
             return try await webView.evaluateJavaScript(js)
 
@@ -1132,6 +1312,7 @@ extension WebView : ViewRepresentable {
 //        }
     }
 
+
     func update(from webView: WebView) {
         self.webView = webView
         self.navigator = webView.navigator
@@ -1139,6 +1320,12 @@ extension WebView : ViewRepresentable {
             self.scriptCaller = scriptCaller
         }
         self.config = webView.config
+        // A shared configuration already has the current handler. Writing its observed
+        // closure back to itself would schedule another SwiftUI update indefinitely.
+        if let engineConfiguration = navigator.webEngine?.configuration,
+           engineConfiguration !== webView.config {
+            engineConfiguration.httpAuthenticationHandler = webView.config.httpAuthenticationHandler
+        }
         let snapshot = proxySnapshot()
         updateScrollProxy(
             contentOffset: snapshot.contentOffset,
@@ -1442,6 +1629,7 @@ final class AndroidScrollTracker {
         guard let coordinator else {
             return
         }
+        coordinator.scrollViewProxy.dragEndContentVelocity = WebScrollPoint()
         let snapshot = snapshot(from: webView)
         coordinator.updateScrollProxy(
             contentOffset: snapshot.contentOffset,
@@ -1518,6 +1706,12 @@ final class AndroidScrollTracker {
             return
         }
 
+        // Android reports pointer velocity. Negate it so the portable value follows
+        // content-offset direction, matching increasing scroll X/Y on both platforms.
+        coordinator.scrollViewProxy.dragEndContentVelocity = WebScrollPoint(
+            x: -velocity.x,
+            y: -velocity.y
+        )
         let minimumFlingVelocity = Double(
             android.view.ViewConfiguration.get(
                 attachedWebView?.getContext() ?? coordinator.config.context ?? ProcessInfo.processInfo.androidContext
@@ -1731,7 +1925,7 @@ extension WebViewCoordinator: WebUIDelegate {
     @MainActor public func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         logger.log("createWebViewWith: \(configuration) \(navigationAction)")
         let request = WebWindowRequest(
-            sourceURL: self.navigator.webEngine?.webView.url,
+            sourceURL: webView.url,
             targetURL: navigationAction.request.url,
             isUserGesture: nil,
             isDialog: nil,
@@ -1771,6 +1965,9 @@ extension WebViewCoordinator: WebUIDelegate {
         }
 
         childEnginesByWebViewID[ObjectIdentifier(childEngine.webView)] = childEngine
+        logger.info(
+            "retained popup child WebEngine owner=WebViewCoordinator childCount=\(self.childEnginesByWebViewID.count): \(childEngine)"
+        )
         return childEngine.webView
     }
 
@@ -1778,6 +1975,9 @@ extension WebViewCoordinator: WebUIDelegate {
         guard let childEngine = childEnginesByWebViewID.removeValue(forKey: ObjectIdentifier(webView)) else {
             return
         }
+        logger.info(
+            "released popup child WebEngine owner=WebViewCoordinator childCount=\(self.childEnginesByWebViewID.count): \(childEngine)"
+        )
         config.uiDelegate?.webViewDidClose(self.webView, child: childEngine)
     }
 
@@ -1791,8 +1991,7 @@ extension WebViewCoordinator: WebUIDelegate {
 
         // Bridge the cross-platform `WebContextMenuAction` list from
         // the host app's configuration into native `UIAction`s. The
-        // same actions list drives Android's `PopupMenu` from
-        // `setOnLongClickListener` below.
+        // same actions list drives Android's long-click dialog.
         let actionsProvider = self.config.linkContextMenuActions
         logger.log("contextMenuConfigurationFor: configuration id=\(ObjectIdentifier(self.config).hashValue) provider set = \(actionsProvider != nil)")
         guard let actionsProvider else {
@@ -1821,6 +2020,16 @@ extension WebViewCoordinator: WebUIDelegate {
 
 @available(macOS 14.0, iOS 17.0, *)
 extension WebViewCoordinator: WebNavigationDelegate {
+    @MainActor
+    public func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @MainActor @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard let engine = navigator.webEngine else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        engine.receiveHTTPAuthentication(challenge, completionHandler: completionHandler)
+    }
+
     @MainActor
     public func webView(_ webView: PlatformWebView, didFinish navigation: WebNavigation!) {
         logger.log("webView \(webView) didFinish navigation \(webView.url?.absoluteString ?? "nil")")
@@ -1886,6 +2095,7 @@ extension WebViewCoordinator: WebNavigationDelegate {
 
     @MainActor
     public func webView(_ webView: PlatformWebView, didStartProvisionalNavigation navigation: WebNavigation!) {
+        navigator.webEngine?.beginHTTPAuthenticationNavigation()
         state.updatePageState(webView: webView)
         self.webView.state.estimatedProgress = 0.0
         self.webView.state.isProvisionallyNavigating = true
@@ -1901,7 +2111,13 @@ extension WebViewCoordinator: WebNavigationDelegate {
             return (.allow, preferences)
         }
 
-        if (self.webView.shouldOverrideUrlLoading?(url) ?? false) {
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame == true
+        if isMainFrame, let engine = navigator.webEngine, engine.configuration.desktopWebsiteForURL != nil {
+            engine.prepareWebsiteMode(for: url)
+            preferences.preferredContentMode = engine.isDesktopWebsite ? .desktop : .mobile
+        }
+
+        if (self.webView.shouldOverrideUrlLoading?(url, isMainFrame) ?? false) {
             logger.log("Override URL loading for \(url)")
             self.webView.state.isProvisionallyNavigating = false
             self.webView.state.isLoading = false
@@ -1988,6 +2204,7 @@ extension WebViewCoordinator: UIScrollViewDelegate {
     }
 
     public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        scrollViewProxy.dragEndContentVelocity = WebScrollPoint()
         updateScrollProxy(
             contentOffset: scrollView.contentOffset,
             contentSize: scrollView.contentSize,
@@ -1997,6 +2214,18 @@ extension WebViewCoordinator: UIScrollViewDelegate {
             isDecelerating: scrollView.isDecelerating
         )
         publicScrollDelegate?.scrollViewWillBeginDragging(scrollViewProxy)
+    }
+
+    public func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity velocity: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+        // UIKit reports points per millisecond in content-offset direction.
+        scrollViewProxy.dragEndContentVelocity = WebScrollPoint(
+            x: Double(velocity.x) * 1_000,
+            y: Double(velocity.y) * 1_000
+        )
     }
 
     public func scrollViewWillBeginDecelerating(_ scrollView: UIScrollView) {

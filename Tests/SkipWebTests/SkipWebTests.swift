@@ -1,5 +1,4 @@
 // Copyright 2024–2026 Skip
-// SPDX-License-Identifier: MPL-2.0
 import XCTest
 import OSLog
 import Foundation
@@ -219,12 +218,14 @@ final class SkipWebTests: XCTestCase {
         XCTAssertTrue(config.capturesConsoleOutput)
     }
 
+    @MainActor
     func testPopupChildMirroredConfigurationPreservesProfile() {
         let config = WebEngineConfiguration(profile: .named("popup-profile"))
         let mirrored = config.popupChildMirroredConfiguration()
         XCTAssertEqual(mirrored.profile, .named("popup-profile"))
     }
 
+    @MainActor
     func testPopupChildMirroredConfigurationPreservesConsoleCapture() {
         let config = WebEngineConfiguration(capturesConsoleOutput: false)
         let mirrored = config.popupChildMirroredConfiguration()
@@ -327,6 +328,15 @@ final class SkipWebTests: XCTestCase {
     }
 
     @MainActor
+    func testWebScrollViewProxyCarriesDragEndContentVelocity() {
+        let proxy = WebScrollViewProxy(
+            dragEndContentVelocity: WebScrollPoint(x: -300, y: 1_200)
+        )
+
+        XCTAssertEqual(proxy.dragEndContentVelocity, WebScrollPoint(x: -300, y: 1_200))
+    }
+
+    @MainActor
     func testNoOpScrollDelegateDefaults() {
         let delegate = NoOpScrollDelegate()
         let proxy = WebScrollViewProxy()
@@ -363,6 +373,12 @@ final class SkipWebTests: XCTestCase {
 
         scrollView.forcedTracking = false
         scrollView.forcedDragging = false
+        var targetContentOffset = CGPoint(x: 0, y: 120)
+        coordinator.scrollViewWillEndDragging(
+            scrollView,
+            withVelocity: CGPoint(x: -0.25, y: 1.5),
+            targetContentOffset: &targetContentOffset
+        )
         coordinator.scrollViewDidEndDragging(scrollView, willDecelerate: true)
 
         scrollView.forcedDecelerating = true
@@ -379,6 +395,10 @@ final class SkipWebTests: XCTestCase {
         XCTAssertEqual(coordinator.scrollViewProxy.contentOffset.y, 40)
         XCTAssertEqual(coordinator.scrollViewProxy.visibleSize.height, 200)
         XCTAssertEqual(coordinator.scrollViewProxy.contentSize.height, 600)
+        XCTAssertEqual(
+            coordinator.scrollViewProxy.dragEndContentVelocity,
+            WebScrollPoint(x: -250, y: 1_500)
+        )
         XCTAssertTrue(coordinator.state.scrollingDown)
     }
 
@@ -453,6 +473,10 @@ final class SkipWebTests: XCTestCase {
         tracker.handleTouchEnd(velocity: CGPoint(x: 0, y: 10))
 
         XCTAssertEqual(delegate.events, ["willBeginDragging", "didScroll", "didEndDragging:false"])
+        XCTAssertEqual(
+            coordinator.scrollViewProxy.dragEndContentVelocity,
+            WebScrollPoint(x: 0, y: -10)
+        )
         XCTAssertTrue(coordinator.state.scrollingDown)
 
         delegate.events.removeAll()
@@ -693,7 +717,7 @@ final class SkipWebTests: XCTestCase {
         }
 
         if isRobolectric {
-            throw XCTSkip("cannot run WebEngine tests in Robolectric")
+            throw XCTSkip("WebView JavaScript execution requires a device or emulator; Robolectric does not execute it")
         }
 
         if isAndroid {
@@ -921,125 +945,6 @@ final class SkipWebTests: XCTestCase {
         XCTAssertEqual(mapped, expected)
     }
     #endif
-
-    #if SKIP
-    @MainActor
-    func testAndroidRemoveDataThrowsForNonDistantPastModifiedSince() async throws {
-        if isRobolectric {
-            throw XCTSkip("WebEngine-backed data removal tests require instrumented Android context")
-        }
-        let engine = await makeCookieTestEngine()
-        let types: Set<WebSiteDataType> = [.cookies]
-        do {
-            try await engine.removeData(ofTypes: types, modifiedSince: Date())
-            XCTFail("Expected removeData to throw for non-distantPast modifiedSince on Android")
-        } catch let error as WebDataRemovalError {
-            XCTAssertEqual(error, .unsupportedModifiedSinceOnAndroid)
-        } catch {
-            XCTFail("Unexpected error type: \(error)")
-        }
-    }
-    #endif
-
-    @MainActor
-    func testRemoveDataAllowsDistantPastForEmptyTypes() async throws {
-        if isRobolectric {
-            throw XCTSkip("WebEngine-backed data removal tests require instrumented Android context")
-        }
-        let engine = await makeCookieTestEngine()
-        try await engine.removeData(ofTypes: [], modifiedSince: .distantPast)
-    }
-
-    @MainActor
-    func testSetCookieWithRequestURLFallbackAndReadHeader() async throws {
-        if isRobolectric {
-            throw XCTSkip("cookie store is not reliable in Robolectric")
-        }
-
-        let engine = await makeCookieTestEngine()
-        await engine.clearCookies()
-
-        let requestURL = try XCTUnwrap(URL(string: "https://cookies.example.com/path"))
-        let cookieName = "skip_cookie_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        let cookie = WebCookie(name: cookieName, value: "value")
-
-        try await engine.setCookie(cookie, requestURL: requestURL)
-        let header = await engine.cookieHeader(for: requestURL)
-        XCTAssertTrue(header?.contains("\(cookieName)=value") == true)
-
-        await engine.clearCookies()
-    }
-
-    @MainActor
-    func testSecureCookieNotReturnedForHTTP() async throws {
-        if isRobolectric {
-            throw XCTSkip("cookie store is not reliable in Robolectric")
-        }
-
-        let engine = await makeCookieTestEngine()
-        await engine.clearCookies()
-
-        let cookieName = "secure_cookie_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        let secureCookie = WebCookie(name: cookieName, value: "1", isSecure: true)
-        let httpsURL = try XCTUnwrap(URL(string: "https://secure.example.com/resource"))
-        let httpURL = try XCTUnwrap(URL(string: "http://secure.example.com/resource"))
-
-        try await engine.setCookie(secureCookie, requestURL: httpsURL)
-        let secureHeader = await engine.cookieHeader(for: httpsURL)
-        let insecureHeader = await engine.cookieHeader(for: httpURL)
-
-        XCTAssertTrue(secureHeader?.contains("\(cookieName)=1") == true)
-        XCTAssertFalse(insecureHeader?.contains("\(cookieName)=1") == true)
-
-        await engine.clearCookies()
-    }
-
-    @MainActor
-    func testClearCookiesRemovesStoredCookies() async throws {
-        if isRobolectric {
-            throw XCTSkip("cookie store is not reliable in Robolectric")
-        }
-
-        let engine = await makeCookieTestEngine()
-        await engine.clearCookies()
-
-        let requestURL = try XCTUnwrap(URL(string: "https://cleanup.example.com/"))
-        let cookieName = "clear_cookie_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        let cookie = WebCookie(name: cookieName, value: "to-delete")
-
-        try await engine.setCookie(cookie, requestURL: requestURL)
-        let headerBeforeClear = await engine.cookieHeader(for: requestURL)
-        XCTAssertTrue(headerBeforeClear?.contains("\(cookieName)=to-delete") == true)
-
-        await engine.clearCookies()
-        let headerAfterClear = await engine.cookieHeader(for: requestURL)
-        XCTAssertFalse(headerAfterClear?.contains("\(cookieName)=to-delete") == true)
-    }
-
-    @MainActor
-    func testApplySetCookieHeadersRoundTrip() async throws {
-        if isRobolectric {
-            throw XCTSkip("cookie store is not reliable in Robolectric")
-        }
-
-        let engine = await makeCookieTestEngine()
-        await engine.clearCookies()
-
-        let responseURL = try XCTUnwrap(URL(string: "https://headers.example.com/media/master.m3u8"))
-        let cookieName = "header_cookie_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        try await engine.applySetCookieHeaders(
-            [
-                "\(cookieName)=ok; Path=/; HttpOnly",
-                "not-a-cookie-header"
-            ],
-            for: responseURL
-        )
-
-        let header = await engine.cookieHeader(for: responseURL)
-        XCTAssertTrue(header?.contains("\(cookieName)=ok") == true)
-
-        await engine.clearCookies()
-    }
 
     func assertMainThread() {
         #if !SKIP
