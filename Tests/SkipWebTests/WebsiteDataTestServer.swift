@@ -110,6 +110,9 @@ final class WebsiteDataTestServer: @unchecked Sendable {
         let count = (counts[path] ?? 0) + 1
         counts[path] = count
         lock.unlock()
+        if path == "/redirect" {
+            return "HTTP/1.1 302 Found\r\nLocation: /fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
         let body: String
         let mime: String
         let cacheControl: String
@@ -117,6 +120,13 @@ final class WebsiteDataTestServer: @unchecked Sendable {
             body = String(count)
             mime = "text/plain"
             cacheControl = "public, max-age=3600"
+        } else if path == "/image-link" {
+            body = """
+            <meta name="viewport" content="width=device-width"><style>*{margin:0}img{width:100vw;height:100vh}</style>
+            <a href="/watch"><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="></a>
+            """
+            mime = "text/html"
+            cacheControl = "no-store"
         } else if path == "/worker.js" {
             body = "self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));"
             mime = "text/javascript"
@@ -209,29 +219,50 @@ final class WebsiteDataTestServer: @unchecked Sendable {
     function database() {
       return new Promise((resolve, reject) => {
         const request = indexedDB.open('clear-data-fixture', 1);
-        request.onupgradeneeded = () => {
-          fixtureEvent('database upgrade needed');
-          request.result.createObjectStore('values');
+        request.onupgradeneeded = event => {
+          fixtureEvent('database upgrade ' + event.oldVersion + ' -> ' + event.newVersion);
+          const tx = request.transaction;
+          tx.onabort = () => fixtureEvent('database upgrade aborted: ' + String(tx.error));
+          tx.oncomplete = () => fixtureEvent('database upgrade committed');
+          try {
+            request.result.createObjectStore('values');
+            fixtureEvent('created object store values');
+          } catch (error) {
+            fixtureEvent('createObjectStore(values) failed: ' + String(error));
+            throw error;
+          }
         };
         request.onblocked = () => fixtureEvent('database open blocked');
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error);
       });
     }
+    async function writeIndexedValue(value) {
+      const db = await fixtureAwait('database open', () => database());
+      try {
+        await fixtureAwait('seed transaction complete', () => new Promise((resolve, reject) => {
+          const tx = db.transaction('values', 'readwrite');
+          tx.oncomplete = resolve;
+          tx.onabort = () => reject(tx.error || new DOMException('Seed transaction aborted', 'AbortError'));
+          tx.objectStore('values').put(value, 'fixture');
+        }));
+      } finally {
+        db.close();
+        fixtureEvent('database close');
+      }
+    }
     async function seed(value, key) {
       fixtureEvent('seed cookie/localStorage/sessionStorage');
       document.cookie = 'fixture=' + value + '; path=/';
       localStorage.setItem('fixture', value);
       sessionStorage.setItem('fixture', value);
-      const db = await fixtureAwait('database open', () => database());
-      await fixtureAwait('seed transaction complete', () => new Promise((resolve, reject) => {
-        const tx = db.transaction('values', 'readwrite');
-        tx.objectStore('values').put(value, 'fixture');
-        tx.oncomplete = resolve; tx.onerror = () => reject(tx.error);
-        tx.onabort = () => fixtureEvent('seed transaction aborted: ' + String(tx.error));
-      }));
-      db.close();
-      fixtureEvent('database close');
+      try {
+        await writeIndexedValue(value);
+      } catch (error) {
+        if (error.name !== 'AbortError') throw error;
+        fixtureEvent('retry aborted IndexedDB seed');
+        await writeIndexedValue(value);
+      }
       await cachedValue(key);
     }
     async function cachedValue(key) {

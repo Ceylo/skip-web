@@ -1,4 +1,5 @@
 // Copyright 2024–2026 Skip
+// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
 import SwiftUI
@@ -17,6 +18,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat.startActivity
 
+import java.lang.ref.WeakReference
 import android.webkit.WebViewClient
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -456,6 +458,13 @@ public final class WebViewNavigator: @unchecked Sendable {
         webEngine?.scheduleLoad(url: url)
     }
 
+    /// Schedules a load for the exact address the user selected in the host UI, such as a bookmark.
+    /// The main-frame navigation policy receives `.hostCommand` for that destination.
+    /// Use `load(url:)` for automatic loads. Without an attached engine this method does nothing.
+    @MainActor public func loadUserSelectedURL(_ url: URL) {
+        webEngine?.scheduleLoad(url: url, userSelected: true)
+    }
+
     /// Loads a URL and throws any profile setup/navigation preflight errors.
     @MainActor public func loadOrThrow(url: URL) async throws {
         // TODO: handle newTab
@@ -592,6 +601,7 @@ public struct MessageHandlerRouter {
 }
 
 struct WebViewClient : android.webkit.WebViewClient {
+    let isDetachedPopup: Bool
     let state: WebViewState
     let onNavigationCommitted: (() -> Void)?
     let onNavigationFinished: (() -> Void)?
@@ -600,7 +610,10 @@ struct WebViewClient : android.webkit.WebViewClient {
     let shouldOverrideUrlLoadingHandler: ((_ url: URL, _ isMainFrame: Bool) -> Bool)?
 
     /// Reports a main-frame navigation rejected by SkipWeb's Android content rules.
-    func contentRuleDidBlockNavigation(to url: URL) {
+    func contentRuleDidBlockNavigation(to url: URL, in engine: WebEngine) {
+        if isDetachedPopup, engine.androidNavigationDelegate?.webEngineDidBlockContentRuleNavigation(engine, to: url) == true {
+            return
+        }
         onContentRuleBlockedNavigation?(url)
     }
 
@@ -696,10 +709,22 @@ private final class LinkHrefHandler: android.os.Handler {
     }
 }
 
-final class SkipWebChromeClient : android.webkit.WebChromeClient {
+class LinkObservingChromeClient : android.webkit.WebChromeClient {
+    override init() { super.init() }
+
+    override func onJsPrompt(view: PlatformWebView, url: String?, message: String?, defaultValue: String?, result: android.webkit.JsPromptResult) -> Bool {
+        let engine = (view.webViewClient as? AndroidEngineWebViewClient)?.engine
+        guard engine?.handleLinkPrompt(message, data: defaultValue) == true else {
+            return super.onJsPrompt(view, url, message, defaultValue, result)
+        }
+        result.confirm("")
+        return true
+    }
+}
+
+final class SkipWebChromeClient : LinkObservingChromeClient {
     let webView: WebView
     let webEngine: WebEngine
-    private var childEnginesByWebViewHash: [Int32: WebEngine] = [:]
 
     init(webView: WebView, webEngine: WebEngine) {
         self.webView = webView
@@ -728,6 +753,7 @@ final class SkipWebChromeClient : android.webkit.WebChromeClient {
 
         childEngine.webView.setBackgroundColor(0x000000)
         childEngine.webView.addJavascriptInterface(MessageHandlerRouter(webEngine: childEngine), "skipWebAndroidMessageHandler")
+        childEngine.installLinkObserver()
         childEngine.installAndroidScriptMessageFacadeIfNeeded()
         childEngine.installAndroidDocumentStartUserScriptsIfNeeded()
         // A detached popup must not publish its URL, title, or history into the opener.
@@ -738,6 +764,7 @@ final class SkipWebChromeClient : android.webkit.WebChromeClient {
             onDownloadRequested: self.webView.onDownloadRequested
         ))
         childEngine.setAndroidEmbeddedNavigationClient(WebViewClient(
+            isDetachedPopup: true,
             state: childState,
             onNavigationCommitted: nil,
             onNavigationFinished: nil,
@@ -794,9 +821,9 @@ final class SkipWebChromeClient : android.webkit.WebChromeClient {
             return false
         }
 
+        childEngine.androidPopupOpener = WeakReference(self)
         transport.setWebView(childEngine.webView)
         resultMsg.sendToTarget()
-        childEnginesByWebViewHash[childEngine.webView.hashCode()] = childEngine
         return true
     }
 
@@ -804,13 +831,16 @@ final class SkipWebChromeClient : android.webkit.WebChromeClient {
         defer {
             super.onCloseWindow(window)
         }
-        guard let childEngine = childEnginesByWebViewHash.removeValue(forKey: window.hashCode()) else {
-            return
-        }
-        if let closeWindowHandler = webEngine.configuration.androidCloseWindowHandler {
-            closeWindowHandler(self.webView, childEngine)
+        guard let client = window.webViewClient as? AndroidEngineWebViewClient,
+              let child = client.engine, let opener = child.androidPopupOpener else { return }
+        child.androidPopupOpener = nil
+        // A mounted child receives close on its own chrome client. Prefer the original owner
+        // while it is alive, and allow the current owner to handle close after an opener remount.
+        let owner = opener.get() ?? self
+        if let closeWindowHandler = owner.webEngine.configuration.androidCloseWindowHandler {
+            closeWindowHandler(owner.webView, child)
         } else {
-            webEngine.configuration.uiDelegate?.webViewDidClose(self.webView, child: childEngine)
+            owner.webEngine.configuration.uiDelegate?.webViewDidClose(owner.webView, child: child)
         }
     }
 }
@@ -844,12 +874,13 @@ extension WebView : ViewRepresentable {
         }
         webEngine.webView.setBackgroundColor(0x000000) // prevents screen flashing: https://issuetracker.google.com/issues/314821744
         webEngine.webView.addJavascriptInterface(MessageHandlerRouter(webEngine: webEngine), "skipWebAndroidMessageHandler")
+        webEngine.installLinkObserver()
         webEngine.installAndroidScriptMessageFacadeIfNeeded()
         webEngine.installAndroidDocumentStartUserScriptsIfNeeded()
-        if config.uiDelegate != nil || config.androidCreateWindowHandler != nil {
+        if config.uiDelegate != nil || config.androidCreateWindowHandler != nil || webEngine.androidPopupOpener != nil {
             webEngine.webView.webChromeClient = SkipWebChromeClient(webView: self, webEngine: webEngine)
         } else {
-            webEngine.webView.webChromeClient = android.webkit.WebChromeClient()
+            webEngine.webView.webChromeClient = LinkObservingChromeClient()
         }
         #else
         let configuration = webEngine.webView.configuration
@@ -881,6 +912,10 @@ extension WebView : ViewRepresentable {
         webEngine.linkMenuGeneration += 1
         // Adopt the mounted owner's callbacks when reusing a prepared or popup engine.
         // In particular, a popup must not retain its parent's script-message delegate.
+        if webEngine.configuration !== config {
+            webEngine.configuration.navigationDelegate = config.navigationDelegate
+            webEngine.configuration.usesInheritedNavigationDelegate = config.usesInheritedNavigationDelegate
+        }
         webEngine.configuration.scriptMessageDelegate = config.scriptMessageDelegate
         webEngine.configuration.httpAuthenticationHandler = config.httpAuthenticationHandler
         webEngine.configuration.uiDelegate = config.uiDelegate
@@ -895,6 +930,7 @@ extension WebView : ViewRepresentable {
             onDownloadRequested: onDownloadRequested
         ))
         webEngine.setAndroidEmbeddedNavigationClient(WebViewClient(
+            isDetachedPopup: false,
             state: state,
             onNavigationCommitted: onNavigationCommitted,
             onNavigationFinished: onNavigationFinished,
@@ -2048,6 +2084,7 @@ extension WebViewCoordinator: WebNavigationDelegate {
 
     @MainActor
     public func webView(_ webView: PlatformWebView, didFailProvisionalNavigation navigation: WebNavigation!, withError error: Error) {
+        navigator.webEngine?.finishedMainFrameNavigation(navigation)
         if shouldSuppressPolicyCancellationFailure(error) {
             return
         }
@@ -2069,6 +2106,7 @@ extension WebViewCoordinator: WebNavigationDelegate {
 
     @MainActor
     public func webView(_ webView: PlatformWebView, didFail navigation: WebNavigation!, withError error: Error) {
+        navigator.webEngine?.finishedMainFrameNavigation(navigation)
         logger.log("webView(\(webView)) didFail navigation: \(navigation), withError: \(error)")
         scriptCaller?.removeAllMultiTargetFrames()
         self.webView.state.isLoading = false
@@ -2084,6 +2122,7 @@ extension WebViewCoordinator: WebNavigationDelegate {
 
     @MainActor
     public func webView(_ webView: PlatformWebView, didCommit navigation: WebNavigation!) {
+        navigator.webEngine?.finishedMainFrameNavigation(navigation, committed: webView.url)
         scriptCaller?.removeAllMultiTargetFrames()
         self.webView.state.isLoading = true
         self.webView.state.isProvisionallyNavigating = false
@@ -2093,8 +2132,16 @@ extension WebViewCoordinator: WebNavigationDelegate {
         }
     }
 
+    #if !SKIP
+    @MainActor
+    public func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        navigator.webEngine?.receivedServerRedirect(navigation, url: webView.url)
+    }
+    #endif
+
     @MainActor
     public func webView(_ webView: PlatformWebView, didStartProvisionalNavigation navigation: WebNavigation!) {
+        navigator.webEngine?.startedMainFrameNavigation(navigation)
         navigator.webEngine?.beginHTTPAuthenticationNavigation()
         state.updatePageState(webView: webView)
         self.webView.state.estimatedProgress = 0.0
@@ -2117,7 +2164,9 @@ extension WebViewCoordinator: WebNavigationDelegate {
             preferences.preferredContentMode = engine.isDesktopWebsite ? .desktop : .mobile
         }
 
-        if (self.webView.shouldOverrideUrlLoading?(url, isMainFrame) ?? false) {
+        let policy = await navigator.webEngine?.iosMainFrameDecision(navigationAction) ?? .performDefaultHandling
+        if policy == .cancel || (policy == .performDefaultHandling && (self.webView.shouldOverrideUrlLoading?(url, isMainFrame) ?? false)) {
+            suppressNextPageLoadPolicyCancellationFailure = policy == .cancel
             logger.log("Override URL loading for \(url)")
             self.webView.state.isProvisionallyNavigating = false
             self.webView.state.isLoading = false
@@ -2140,6 +2189,17 @@ extension WebViewCoordinator: WebNavigationDelegate {
         #if !SKIP
         suppressNextPageLoadPolicyCancellationFailure = false
 
+        let policy = navigator.webEngine?.mainFrameResponsePolicy(navigationResponse) { url in
+            self.webView.shouldOverrideUrlLoading?(url, true) ?? false
+        } ?? .allow
+        if policy != .allow {
+            if policy == .cancelCurrent {
+                state.isProvisionallyNavigating = false
+                state.isLoading = false
+            }
+            suppressNextPageLoadPolicyCancellationFailure = true
+            return .cancel
+        }
         if navigationResponse.isForMainFrame {
             let contentDisposition = contentDispositionHeader(from: navigationResponse.response)
             if WebDownloadRequest.shouldTreatResponseAsDownload(
